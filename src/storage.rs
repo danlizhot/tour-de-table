@@ -1680,9 +1680,12 @@ mod tests {
             let mut relu: serde_json::Value = serde_json::from_slice(&std::fs::read(m.dir_dans(&racine).join("rencontre.json")).unwrap()).unwrap();
             assert_eq!(relu["format"], FORMAT, "le numéro du format est écrit");
             // `dossier` : le nom du dossier fait foi (voir `charger`).
-            for (cle, valeur) in original.as_object().unwrap().iter().filter(|(cle, _)| *cle != "dossier") {
+            for (cle, valeur) in original.as_object().unwrap().iter().filter(|(cle, _)| *cle != "dossier" && *cle != "started_at") {
                 assert_eq!(relu.get(cle), Some(valeur), "{} : champ « {cle} »", m.dossier);
             }
+            // `started_at` se réécrit dans le fuseau de la machine (UTC sur la CI) : seul l'instant doit être conservé.
+            let instant = |v: &serde_json::Value| DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap();
+            assert_eq!(instant(&relu["started_at"]), instant(&original["started_at"]), "{} : champ « started_at »", m.dossier);
             // Les champs ajoutés depuis ont leur valeur par défaut et ne s'écrivent que s'ils servent.
             let relu = relu.as_object_mut().unwrap();
             relu.retain(|cle, _| !original.as_object().unwrap().contains_key(cle) && cle != "format" && cle != "dossier");
