@@ -376,6 +376,12 @@ paquet dont Windows peut rediriger le dossier `%APPDATA%` ; pour un déploiement
 préférez la version `.zip`, ou vérifiez l'emplacement réel dans la première ligne de
 `journal.txt`.
 
+**Dossier des rencontres partagé.** Le dossier `Musique\Tour de table` peut être synchronisé (OneDrive, lecteur
+réseau). Le format des fichiers est stable et décrit dans [docs/format-des-fichiers.md](docs/format-des-fichiers.md) :
+chaque version lit les rencontres des versions précédentes, et une version plus ancienne ne réécrit jamais une rencontre
+enregistrée par une version plus récente (elle demande de mettre l'application à jour). Gardez quand même la même
+version sur les postes qui partagent un dossier.
+
 ## Dépannage
 
 * **Journal** : chaque lancement écrit `journal.txt` dans le dossier de données (voir plus haut),

@@ -163,8 +163,11 @@ Le code n'a jamais été passé par `rustfmt` (lignes d'environ 130 colonnes, sa
   (Hugging Face), automatique au premier démarrage ou quand un modèle manque. Pas de
   télémétrie. Toute nouvelle connexion exige de mettre à jour `CONFIDENTIALITE.md` (et la page
   publiée, voir README).
-* **Compatibilité ascendante de `rencontre.json`** (et de la configuration) : tout nouveau champ
-  de `Meeting`, `Agenda` ou d'une structure sérialisée porte `#[serde(default)]`, pour que les
-  rencontres existantes se chargent toujours. Ne jamais renommer ni retirer un champ sérialisé.
+* **Format des fichiers stable** (`docs/format-des-fichiers.md`) : tout nouveau champ de `Meeting`, `Agenda`,
+  `Index` ou d'une structure sérialisée porte `#[serde(default)]`, pour que les rencontres existantes se chargent
+  toujours (la configuration aussi). Ne jamais renommer ni retirer un champ sérialisé, ni changer son sens. Dès que ce
+  qu'on écrit dans `rencontre.json` ou `index-audio.json` change, augmenter `storage::FORMAT`, ajouter un exemple de
+  l'ancien format aux tests (`formats_precedents`) et une ligne au tableau du document : une version plus ancienne ne
+  réécrit jamais un fichier d'un format plus récent (`list`, `save`, `blocs::lire_index`).
 * Les erreurs remontent à l'utilisateur par `notify(…, true)` avec un message clair en français,
   et sont journalisées (`log::error!`).

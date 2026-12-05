@@ -69,6 +69,9 @@ pub struct Bloc {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Index {
+    /// Format du fichier, comme celui de `rencontre.json` (`storage::FORMAT`) : absent (0) avant la 0.6.
+    #[serde(default, serialize_with = "crate::storage::format_ecrit")]
+    pub format: u32,
     #[serde(default = "frequence")]
     pub frequence: u32,
     #[serde(default)]
@@ -81,7 +84,7 @@ fn frequence() -> u32 {
 
 impl Default for Index {
     fn default() -> Self {
-        Self { frequence: SAMPLE_RATE, blocs: Vec::new() }
+        Self { format: crate::storage::FORMAT, frequence: SAMPLE_RATE, blocs: Vec::new() }
     }
 }
 
@@ -93,6 +96,9 @@ pub fn existe(dir: &Path) -> bool {
 pub fn lire_index(dir: &Path) -> Result<Index> {
     let json = std::fs::read(dir.join(INDEX)).context("index-audio.json introuvable")?;
     let index: Index = serde_json::from_slice(&json).context("index-audio.json illisible")?;
+    if index.format > crate::storage::FORMAT {
+        bail!("index-audio.json : rencontre {}", crate::storage::PLUS_RECENTE);
+    }
     // Les fichiers de l'index sont lus, recoupés et supprimés : un index modifié (dossier de
     // rencontre reçu d'ailleurs) ne doit désigner aucun fichier hors du dossier de la rencontre.
     if let Some(b) = index.blocs.iter().find(|b| !chemin_interne(&b.fichier)) {
@@ -110,6 +116,9 @@ fn chemin_interne(fichier: &str) -> bool {
 
 /// Écriture atomique et forcée sur le disque, comme `Meeting::save`.
 pub fn ecrire_index(dir: &Path, index: &Index) -> Result<()> {
+    if index.format > crate::storage::FORMAT {
+        bail!("index-audio.json : rencontre {}", crate::storage::PLUS_RECENTE);
+    }
     crate::storage::ecrire_durable(&dir.join(INDEX), &serde_json::to_vec_pretty(index)?).context("Sauvegarde de index-audio.json")
 }
 
@@ -765,7 +774,7 @@ pub fn consolider(dir: &Path, date: chrono::NaiveDate) -> Result<()> {
         return Ok(());
     }
     let base = nom_consolide(date);
-    let mut nouvel = Index { frequence: index.frequence, blocs: Vec::new() };
+    let mut nouvel = Index { frequence: index.frequence, ..Default::default() };
     // Toutes les sources sont écrites et vérifiées avant qu'aucun fichier ne prenne son nom.
     let mut prets = Vec::new();
     for source in sources(&index) {
@@ -1478,5 +1487,29 @@ mod tests {
         let cent: Vec<String> = (0..120).map(|i| format!("Point {i}")).collect();
         assert_eq!(prefixe(Some(104), &cent), "105-point-104");
         assert_eq!(prefixe(None, &cent), "000-hors-point");
+    }
+
+    #[test]
+    fn format_de_l_index() {
+        let dir = temporaire("format-index");
+        // Index d'avant la 0.6 : sans numéro de format, relu puis réécrit au format actuel sans rien perdre.
+        let ancien = r#"{"frequence": 16000, "blocs": [{"point": null, "passage": 1, "numero": 1, "source": "Salle", "decalage": 0,
+            "echantillons": 16000, "duree_ms": 1000, "fichier": "00-hors-point/passage-01/bloc-001-salle.wav", "sha256": "ab"}]}"#;
+        std::fs::write(dir.join(INDEX), ancien).unwrap();
+        let index = lire_index(&dir).unwrap();
+        assert_eq!((index.format, index.blocs.len()), (0, 1));
+        ecrire_index(&dir, &index).unwrap();
+        let relu: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(INDEX)).unwrap()).unwrap();
+        assert_eq!(relu["format"], crate::storage::FORMAT);
+        assert_eq!(relu["blocs"][0]["fichier"], "00-hors-point/passage-01/bloc-001-salle.wav");
+        assert_eq!(Index::default().format, crate::storage::FORMAT);
+        // Index d'une version plus récente : ni lu ni réécrit.
+        let recent = format!("{{\"format\": {}, \"frequence\": 16000, \"blocs\": []}}", crate::storage::FORMAT + 1);
+        std::fs::write(dir.join(INDEX), &recent).unwrap();
+        assert!(lire_index(&dir).is_err());
+        let index: Index = serde_json::from_str(&recent).unwrap();
+        assert!(ecrire_index(&dir, &index).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(INDEX)).unwrap(), recent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
