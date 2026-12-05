@@ -149,7 +149,7 @@ pub fn appliquer(dir: &Path, rencontre: &mut Meeting, frontieres: &[Frontiere]) 
         })
         .collect();
 
-    let mut nouvel = Index { frequence: index.frequence, blocs: Vec::new() };
+    let mut nouvel = Index { frequence: index.frequence, ..Default::default() };
     let mut numeros = vec![0u32; troncons.len()];
     for g in &groupes {
         let mut pistes = None;

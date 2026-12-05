@@ -20,8 +20,26 @@ use crate::agenda::Point;
 use crate::nettoyage::Nettoyage;
 use crate::stt::Segment;
 
+/// Version du format des dossiers de rencontre (`rencontre.json` et `index-audio.json`), décrit dans
+/// `docs/format-des-fichiers.md`. À augmenter dès que ce qu'on écrit change (champ ajouté, sens d'une valeur), avec
+/// un exemple de l'ancien format dans les tests (`formats_precedents`) : une version plus ancienne de Tour de table
+/// ignorerait le nouveau champ et l'effacerait en réécrivant le fichier. Elle laisse donc de côté tout fichier d'un
+/// format plus récent que le sien (`list`, `blocs::lire_index`) et ne le réécrit jamais (`save`).
+pub const FORMAT: u32 = 1;
+
+/// Avis d'un fichier écrit par une version plus récente de Tour de table.
+pub const PLUS_RECENTE: &str = "enregistrée par une version plus récente de Tour de table : mettez l'application à jour pour l'ouvrir";
+
+/// Le numéro écrit est toujours celui de cette version : un fichier plus récent n'est jamais réécrit.
+pub fn format_ecrit<S: serde::Serializer>(_: &u32, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_u32(FORMAT)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Meeting {
+    /// Format du fichier (`FORMAT`) : absent (0) des rencontres d'avant la 0.6.
+    #[serde(default, serialize_with = "format_ecrit")]
+    pub format: u32,
     pub id: String,
     /// Nom du dossier dans `config::meetings_dir()`, fixé à la création : renommer la rencontre ne
     /// renomme pas son dossier. Absent des rencontres d'avant la 0.1.2 ; `list` le complète.
@@ -173,6 +191,7 @@ impl Meeting {
     fn nouvelle_dans(racine: &Path, model: &str, titre: Option<String>, started_at: DateTime<Local>) -> Self {
         let title = titre.unwrap_or_else(|| started_at.format(TITRE_PAR_DEFAUT).to_string());
         Self {
+            format: FORMAT,
             id: Local::now().format("%Y-%m-%d_%H-%M-%S").to_string(),
             dossier: nom_dossier(racine, &started_at, &title),
             title,
@@ -218,6 +237,9 @@ impl Meeting {
     }
 
     fn save_dans(&self, racine: &Path) -> Result<()> {
+        if self.format > FORMAT {
+            anyhow::bail!("« {} » {PLUS_RECENTE}", self.title);
+        }
         let dir = self.dir_dans(racine);
         std::fs::create_dir_all(&dir)?;
         ecrire_durable(&dir.join("rencontre.json"), &serde_json::to_vec_pretty(self)?).context("Sauvegarde de la rencontre")
@@ -628,21 +650,50 @@ pub fn synchroniser(chemin: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(chemin)?.sync_data()
 }
 
-pub fn list() -> Vec<Meeting> {
+/// Rencontres du dossier, les plus récentes d'abord, et celles qu'on ne peut pas montrer.
+#[derive(Default)]
+pub struct Historique {
+    pub rencontres: Vec<Meeting>,
+    /// Dossiers dont `rencontre.json` vient d'une version plus récente de Tour de table : ni affichés ni réécrits.
+    pub plus_recentes: Vec<PathBuf>,
+    /// Dossiers dont `rencontre.json` ne se lit pas : laissés tels quels, jamais réécrits.
+    pub illisibles: Vec<PathBuf>,
+}
+
+impl Historique {
+    /// Avis à montrer au démarrage pour les rencontres laissées de côté.
+    pub fn avis(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        match self.plus_recentes.len() {
+            0 => {}
+            1 => v.push(format!("Une rencontre a été {PLUS_RECENTE}.")),
+            n => v.push(format!("{n} rencontres ont été {}.", PLUS_RECENTE.replacen("enregistrée", "enregistrées", 1))),
+        }
+        let noms = |d: &[PathBuf]| d.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
+        if !self.illisibles.is_empty() {
+            v.push(format!("Rencontre illisible, laissée telle quelle dans le dossier Tour de table : {}.", noms(&self.illisibles)));
+        }
+        v
+    }
+}
+
+pub fn list() -> Historique {
     list_dans(&crate::config::meetings_dir())
 }
 
-fn list_dans(racine: &Path) -> Vec<Meeting> {
-    let mut v: Vec<Meeting> = std::fs::read_dir(racine)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|dir| !finir_suppression(dir))
-        .filter_map(|dir| charger(&dir))
-        .collect();
-    v.sort_by_key(|m| std::cmp::Reverse(m.started_at));
-    v
+fn list_dans(racine: &Path) -> Historique {
+    let mut h = Historique::default();
+    let dossiers = std::fs::read_dir(racine).into_iter().flatten().flatten().map(|e| e.path()).filter(|dir| !finir_suppression(dir));
+    for dir in dossiers {
+        match charger(&dir) {
+            Lecture::Rencontre(m) => h.rencontres.push(*m),
+            Lecture::PlusRecente => h.plus_recentes.push(dir),
+            Lecture::Illisible => h.illisibles.push(dir),
+            Lecture::Aucune => {}
+        }
+    }
+    h.rencontres.sort_by_key(|m| std::cmp::Reverse(m.started_at));
+    h
 }
 
 /// Rencontre lue depuis un `rencontre.json` quelconque (ligne de commande) : son dossier reste
@@ -650,18 +701,44 @@ fn list_dans(racine: &Path) -> Vec<Meeting> {
 pub fn charger_fichier(chemin: &Path) -> Result<Meeting> {
     let json = std::fs::read(chemin).with_context(|| format!("Lecture de {}", chemin.display()))?;
     let mut m: Meeting = serde_json::from_slice(&json).with_context(|| format!("{} illisible", chemin.display()))?;
+    if m.format > FORMAT {
+        anyhow::bail!("{} : rencontre {PLUS_RECENTE}", chemin.display());
+    }
     let dir = std::path::absolute(chemin)?.parent().context("dossier de la rencontre")?.to_path_buf();
     m.dossier = dir.to_string_lossy().into_owned();
     Ok(m)
 }
 
-/// Lit `rencontre.json` ; `None` pour tout autre dossier (l'utilisateur range ce qu'il veut dans Musique).
-fn charger(dir: &Path) -> Option<Meeting> {
-    let json = std::fs::read(dir.join("rencontre.json")).ok()?;
-    let mut m: Meeting = serde_json::from_slice(&json).map_err(|e| log::warn!("{} illisible : {e}", dir.display())).ok()?;
-    // Le dossier fait foi : ancien format sans `dossier`, ou dossier renommé à la main.
-    m.dossier = dir.file_name()?.to_string_lossy().into_owned();
-    Some(m)
+enum Lecture {
+    Rencontre(Box<Meeting>),
+    PlusRecente,
+    Illisible,
+    /// Pas un dossier de rencontre : l'utilisateur range ce qu'il veut dans Musique.
+    Aucune,
+}
+
+/// Lit `rencontre.json`.
+fn charger(dir: &Path) -> Lecture {
+    let (Ok(json), Some(nom)) = (std::fs::read(dir.join("rencontre.json")), dir.file_name()) else { return Lecture::Aucune };
+    match serde_json::from_slice::<Meeting>(&json) {
+        Ok(m) if m.format > FORMAT => {
+            log::warn!("{} : format {} (cette version lit jusqu'au {FORMAT})", dir.display(), m.format);
+            Lecture::PlusRecente
+        }
+        Ok(mut m) => {
+            // Le dossier fait foi : ancien format sans `dossier`, ou dossier renommé à la main.
+            m.dossier = nom.to_string_lossy().into_owned();
+            Lecture::Rencontre(Box::new(m))
+        }
+        // Un format plus récent peut aussi changer la forme d'un champ : son numéro se lit quand même.
+        Err(_) if serde_json::from_slice::<serde_json::Value>(&json).ok().and_then(|v| v.get("format")?.as_u64()).is_some_and(|f| f > u64::from(FORMAT)) => {
+            Lecture::PlusRecente
+        }
+        Err(e) => {
+            log::warn!("{} illisible : {e}", dir.display());
+            Lecture::Illisible
+        }
+    }
 }
 
 /// Marque d'un dossier de rencontre à supprimer, posée avant la suppression : si elle ne va pas au bout (application
@@ -820,7 +897,7 @@ pub(crate) fn slug(titre: &str) -> String {
 pub fn migrer(ancienne: &Path, racine: &Path) {
     let Ok(dossiers) = std::fs::read_dir(ancienne) else { return };
     for dir in dossiers.flatten().map(|e| e.path()) {
-        let Some(mut m) = charger(&dir) else {
+        let Lecture::Rencontre(mut m) = charger(&dir) else {
             log::warn!("Migration : {} n'est pas une rencontre lisible, laissé en place", dir.display());
             continue;
         };
@@ -1313,7 +1390,7 @@ mod tests {
         m.save_dans(&racine).unwrap();
         m.title = "Budget révisé".into();
         m.save_dans(&racine).unwrap();
-        let v = list_dans(&racine);
+        let v = list_dans(&racine).rencontres;
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].title.as_str(), v[0].dossier.as_str()), ("Budget révisé", "2026-10-30-rencontre-budget"));
         let _ = std::fs::remove_dir_all(&racine);
@@ -1328,7 +1405,7 @@ mod tests {
         std::fs::write(racine.join("notes.txt"), "").unwrap();
         std::fs::create_dir_all(racine.join("abime")).unwrap();
         std::fs::write(racine.join("abime/rencontre.json"), "{pas du JSON").unwrap();
-        let v = list_dans(&racine);
+        let v = list_dans(&racine).rencontres;
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].title, "Vraie");
         let _ = std::fs::remove_dir_all(&racine);
@@ -1357,7 +1434,7 @@ mod tests {
         let racine = temporaire("ancien-format");
         std::fs::create_dir_all(racine.join("ailleurs")).unwrap();
         std::fs::write(racine.join("ailleurs/rencontre.json"), ANCIEN_FORMAT).unwrap();
-        let v = list_dans(&racine);
+        let v = list_dans(&racine).rencontres;
         assert_eq!(v[0].dossier, "ailleurs");
         assert_eq!(v[0].dir_dans(&racine), racine.join("ailleurs"));
         let _ = std::fs::remove_dir_all(&racine);
@@ -1432,7 +1509,7 @@ mod tests {
         }
         // Marqué, puis l'application fermée avant le retrait : jamais rechargé, retiré au démarrage.
         marquer_dans(&dir).unwrap();
-        assert_eq!(list_dans(&racine).len(), 1);
+        assert_eq!(list_dans(&racine).rencontres.len(), 1);
         assert!(!dir.exists() && voisin.exists());
     }
 
@@ -1450,7 +1527,7 @@ mod tests {
         assert!(!dir.exists());
         assert!(!archives.join("2026-10-30-rencontre-ca.zip.part").exists());
         // Le dossier Archives n'est pas pris pour une rencontre.
-        assert!(list_dans(&racine).is_empty());
+        assert!(list_dans(&racine).rencontres.is_empty());
         let mut lu = zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
         let mut wav = Vec::new();
         std::io::Read::read_to_end(&mut lu.by_name("2026-10-30-rencontre-ca/source/bloc-001.wav").unwrap(), &mut wav).unwrap();
@@ -1514,11 +1591,11 @@ mod tests {
         assert_eq!((m.id.as_str(), m.summary.as_deref()), ("2026-10-30_09-15-00", Some("Tout va bien.")));
         assert!(ancienne.join("vide").exists());
         assert!(donnees.join("corbeille/2026-01-01_10-00-00/rencontre.json").exists());
-        assert_eq!(list_dans(&racine).len(), 1);
+        assert_eq!(list_dans(&racine).rencontres.len(), 1);
 
         // Relancée au démarrage suivant : rien à refaire.
         migrer(&ancienne, &racine);
-        assert_eq!(list_dans(&racine).len(), 1);
+        assert_eq!(list_dans(&racine).rencontres.len(), 1);
         let _ = std::fs::remove_dir_all(&donnees);
     }
 
@@ -1540,5 +1617,132 @@ mod tests {
         assert!(de.join("rencontre.json").exists());
         assert!(vers.join("sous/distance.wav").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `rencontre.json` de la 0.5 (format 0, sans numéro) avec tous ses champs : ordre du jour, points, nettoyage,
+    /// pauses, voix provisoires, temps. Les formats d'avant (0.1 : `ANCIEN_FORMAT`, 0.2 sans voix, 0.4 sans temps) n'en
+    /// sont que des sous-ensembles. Exemple fictif.
+    const FORMAT_0_COMPLET: &str = r##"{
+  "id": "2026-11-20_14-00-00",
+  "dossier": "2026-11-20-rencontre-comite-des-loisirs",
+  "title": "Comité des loisirs",
+  "started_at": "2026-11-20T14:00:00-05:00",
+  "duration_s": 120,
+  "model": "ggml-large-v3-turbo-q5_0.bin",
+  "segments": [
+    {"start_ms": 0, "end_ms": 4000, "source": "Salle", "text": "Bon, on commence."},
+    {"start_ms": 61000, "end_ms": 65000, "source": "Distance", "text": "Le le budget de la patinoire est adopté."}
+  ],
+  "summary": "# Compte rendu\n\nLe budget de la patinoire est adopté.",
+  "agenda": {
+    "file": "Ordre du jour.docx",
+    "text": "1. Ouverture\n2. Patinoire",
+    "points": [
+      {"numero": "1", "titre": "Ouverture", "niveau": 1, "detail": ""},
+      {"numero": "2", "titre": "Patinoire", "niveau": 1, "detail": "Responsable : Mireille"}
+    ]
+  },
+  "periodes": [
+    {"point": 0, "debut_ms": 0, "fin_ms": 60000, "declenchement": "Manuel"},
+    {"point": 1, "debut_ms": 60000, "fin_ms": null, "declenchement": "Auto"}
+  ],
+  "nettoyage": {
+    "phrases": [
+      {"point": 1, "debut_ms": 61000, "fin_ms": 65000, "source": "Distance", "texte": "Le budget de la patinoire est adopté.", "segments": [1]}
+    ],
+    "groupes_faits": 2,
+    "groupes": 2,
+    "segments": 2,
+    "sans_modele": false,
+    "suspendu": false
+  },
+  "pauses": [{"debut_ms": 30000, "fin_ms": 40000}],
+  "interrompue": true,
+  "voix": {"tours": [{"debut_ms": 0, "fin_ms": 4000, "voix": 0}], "noms": ["Mireille"], "provisoire": true},
+  "temps": {"transcription_s": 12, "nettoyage_s": 1, "compte_rendu_s": 300, "voix_s": 20}
+}"##;
+
+    #[test]
+    fn formats_precedents() {
+        // Chaque champ des anciens fichiers est relu, puis réécrit à l'identique : rien ne se perd.
+        let racine = temporaire("formats-precedents");
+        for (nom, json) in [("format-0-01", ANCIEN_FORMAT), ("format-0-05", FORMAT_0_COMPLET)] {
+            std::fs::create_dir_all(racine.join(nom)).unwrap();
+            std::fs::write(racine.join(nom).join("rencontre.json"), json).unwrap();
+        }
+        let h = list_dans(&racine);
+        assert_eq!(h.rencontres.len(), 2);
+        assert!(h.plus_recentes.is_empty() && h.illisibles.is_empty() && h.avis().is_empty());
+        for m in &h.rencontres {
+            assert_eq!(m.format, 0);
+            m.save_dans(&racine).unwrap();
+            let original: serde_json::Value = serde_json::from_str(if m.dossier == "format-0-01" { ANCIEN_FORMAT } else { FORMAT_0_COMPLET }).unwrap();
+            let mut relu: serde_json::Value = serde_json::from_slice(&std::fs::read(m.dir_dans(&racine).join("rencontre.json")).unwrap()).unwrap();
+            assert_eq!(relu["format"], FORMAT, "le numéro du format est écrit");
+            // `dossier` : le nom du dossier fait foi (voir `charger`).
+            for (cle, valeur) in original.as_object().unwrap().iter().filter(|(cle, _)| *cle != "dossier" && *cle != "started_at") {
+                assert_eq!(relu.get(cle), Some(valeur), "{} : champ « {cle} »", m.dossier);
+            }
+            // `started_at` se réécrit dans le fuseau de la machine (UTC sur la CI) : seul l'instant doit être conservé.
+            let instant = |v: &serde_json::Value| DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap();
+            assert_eq!(instant(&relu["started_at"]), instant(&original["started_at"]), "{} : champ « started_at »", m.dossier);
+            // Les champs ajoutés depuis ont leur valeur par défaut et ne s'écrivent que s'ils servent.
+            let relu = relu.as_object_mut().unwrap();
+            relu.retain(|cle, _| !original.as_object().unwrap().contains_key(cle) && cle != "format" && cle != "dossier");
+            for (cle, valeur) in relu.iter() {
+                assert!(valeur.is_null() || valeur == &serde_json::json!([]), "{} : champ ajouté « {cle} » = {valeur}", m.dossier);
+            }
+        }
+        let m = h.rencontres.iter().find(|m| m.dossier == "format-0-05").unwrap();
+        assert_eq!(m.agenda.as_ref().unwrap().points[1].detail, "Responsable : Mireille");
+        assert_eq!(m.periodes[1].declenchement, Declenchement::Auto);
+        assert!(m.interrompue && m.voix.as_ref().unwrap().provisoire);
+        assert_eq!(m.temps.total_s(), Some(313));
+        let _ = std::fs::remove_dir_all(&racine);
+    }
+
+    #[test]
+    fn format_plus_recent_jamais_reecrit() {
+        let racine = temporaire("format-plus-recent");
+        // Champ inconnu dans un format plus récent : cette version l'effacerait en réécrivant le fichier.
+        let recent = FORMAT_0_COMPLET.replacen("{\n", &format!("{{\n  \"format\": {},\n  \"nouveau\": [1, 2],\n", FORMAT + 1), 1);
+        // Champ dont la forme a changé : illisible ici, mais son numéro se lit quand même.
+        let change = recent.replacen("\"duration_s\": 120", "\"duration_s\": {\"secondes\": 120}", 1);
+        for (nom, json) in [("recente", recent.as_str()), ("changee", change.as_str()), ("abimee", "{\"id\": ")] {
+            std::fs::create_dir_all(racine.join(nom)).unwrap();
+            std::fs::write(racine.join(nom).join("rencontre.json"), json).unwrap();
+        }
+        let h = list_dans(&racine);
+        assert!(h.rencontres.is_empty());
+        let mut recentes: Vec<_> = h.plus_recentes.iter().map(|d| d.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        recentes.sort();
+        assert_eq!(recentes, ["changee", "recente"]);
+        assert_eq!(h.illisibles, [racine.join("abimee")]);
+        let avis = h.avis();
+        assert_eq!(avis.len(), 2);
+        assert!(avis[0].starts_with("2 rencontres ont été enregistrées par une version plus récente"), "{}", avis[0]);
+        assert!(avis[1].contains("abimee"), "{}", avis[1]);
+
+        // Lue tout de même (ligne de commande, fichier ouvert ailleurs) : jamais réécrite.
+        let mut m: Meeting = serde_json::from_str(&recent).unwrap();
+        m.dossier = "recente".into();
+        assert_eq!(m.format, FORMAT + 1);
+        assert!(m.save_dans(&racine).unwrap_err().to_string().contains("version plus récente"));
+        assert_eq!(std::fs::read_to_string(racine.join("recente/rencontre.json")).unwrap(), recent, "fichier intact");
+        assert!(charger_fichier(&racine.join("recente/rencontre.json")).is_err());
+        assert_eq!(std::fs::read_to_string(racine.join("abimee/rencontre.json")).unwrap(), "{\"id\": ", "fichier abîmé intact");
+        let _ = std::fs::remove_dir_all(&racine);
+    }
+
+    #[test]
+    fn nouvelle_rencontre_au_format_actuel() {
+        let racine = temporaire("format-actuel");
+        let m = Meeting::nouvelle_dans(&racine, "modele", Some("Essai".into()), Local::now());
+        assert_eq!(m.format, FORMAT);
+        m.save_dans(&racine).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(m.dir_dans(&racine).join("rencontre.json")).unwrap()).unwrap();
+        assert_eq!(json["format"], FORMAT);
+        assert_eq!(list_dans(&racine).rencontres[0].format, FORMAT);
+        let _ = std::fs::remove_dir_all(&racine);
     }
 }

@@ -184,6 +184,8 @@ impl TourDeTableApp {
         let engine = Engine::spawn(move || ctx.request_repaint());
         let cfg = Config::load();
         let (utt_tx, utt_rx) = crossbeam_channel::unbounded();
+        let historique = storage::list();
+        let avis_historique = historique.avis();
         let mut app = Self {
             engine,
             model: ModelState::Missing,
@@ -195,7 +197,7 @@ impl TourDeTableApp {
             utt_rx,
             in_flight: 0,
             finishing: false,
-            meetings: storage::list(),
+            meetings: historique.rencontres,
             view: View::Live,
             show_settings: false,
             installation: installation::Installation::au_demarrage(),
@@ -250,6 +252,9 @@ impl TourDeTableApp {
             ctx: cc.egui_ctx.clone(),
             cfg,
         };
+        for avis in avis_historique {
+            app.notify(avis, true);
+        }
         app.reprendre_rencontres_interrompues();
         app.reprendre_nettoyages();
         app.reprendre_voix_provisoires();
